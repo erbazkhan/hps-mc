@@ -158,5 +158,23 @@ foreach(SCRIPT_IN ${SCRIPTS_IN})
         PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 endforeach()
 
+# Record the commit of the installed source; written to MC_INFO.md by every job (see python/hpsmc/mc_info.py)
+execute_process(COMMAND git log -1 --format=%h WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                OUTPUT_VARIABLE HPSMC_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git log -1 --format=%cs WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                OUTPUT_VARIABLE HPSMC_COMMIT_DATE OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git rev-parse --abbrev-ref HEAD WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                OUTPUT_VARIABLE HPSMC_BRANCH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git status --porcelain --untracked-files=no WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                OUTPUT_VARIABLE HPSMC_LOCAL_CHANGES OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(HPSMC_LOCAL_CHANGES)
+    set(HPSMC_LOCAL_CHANGES "true")
+else()
+    set(HPSMC_LOCAL_CHANGES "false")
+endif()
+file(WRITE ${CMAKE_BINARY_DIR}/hpsmc_build_info.json
+     "{\"commit\": \"${HPSMC_COMMIT}\", \"date\": \"${HPSMC_COMMIT_DATE}\", \"branch\": \"${HPSMC_BRANCH}\", \"local_changes\": ${HPSMC_LOCAL_CHANGES}}\n")
+install(FILES ${CMAKE_BINARY_DIR}/hpsmc_build_info.json DESTINATION share)
+
 # Print install dir
 message(STATUS "HPSMC will be installed at: ${CMAKE_INSTALL_PREFIX}")
