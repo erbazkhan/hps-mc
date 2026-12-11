@@ -21,6 +21,7 @@ from os.path import expanduser
 
 from hpsmc._config import convert_config_value
 from hpsmc import global_config
+import hpsmc.mc_info
 
 ## Initialize logger
 logger = logging.getLogger('hpsmc.job')
@@ -178,7 +179,8 @@ class Job(object):
                      'ignore_return_codes',
                      'check_output_files',
                      'enable_file_chaining',
-                     'enable_env_config']
+                     'enable_env_config',
+                     'enable_mc_info']
     """
 
     # Prefix to indicate ptag in job param file.
@@ -237,6 +239,8 @@ class Job(object):
         self.check_commands = False
         self.enable_file_chaining = True
         self.enable_env_config = False
+        ## Write a record of the job to <output_dir>/mc_info/ and update <output_dir>/MC_INFO.md
+        self.enable_mc_info = True
 
     def add(self, component):
         """!
@@ -534,6 +538,10 @@ class Job(object):
             else:
                 logger.warning('Copy output files is disabled!')
 
+            # Record the job and update the output dir's MC_INFO.md
+            if self.enable_copy_output_files and self.enable_mc_info:
+                hpsmc.mc_info.update(self, start_time, stop_time)
+
             # Perform job cleanup.
             if self.enable_cleanup:
                 self._cleanup()
@@ -569,6 +577,13 @@ class Job(object):
                 elapsed = end - start
                 logger.info("Execution of {} took {} second(s) with return code: {}"
                             .format(component.name, round(elapsed, 4), str(returncode)))
+                try:
+                    command = component.cmd_line_str()
+                except Exception:
+                    command = None
+                component.mc_info = {'command': command,
+                                     'seconds': round(elapsed, 1),
+                                     'return_code': returncode}
 
                 if not self.ignore_return_codes and returncode:
                     raise Exception("Non-zero return code %d from '%s'" % (returncode, component.name))
