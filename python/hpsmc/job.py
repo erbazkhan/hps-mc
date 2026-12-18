@@ -520,26 +520,35 @@ class Job(object):
         # Save job start time
         start_time = time.time()
 
-        # Execute the job.
-        self._execute()
+        record_mc_info = not self.dry_run and self.enable_copy_output_files and self.enable_mc_info
+        try:
+            # Execute the job.
+            self._execute()
 
-        # Copy the output files to the output dir if enabled and not in dry run.
+            # Copy the output files to the output dir if enabled and not in dry run.
+            if not self.dry_run:
+
+                # Print job timer info
+                stop_time = time.time()
+                elapsed = stop_time - start_time
+                logger.info("Job execution took {} seconds".format(round(elapsed, 4)))
+
+                # Copy by file path or ptag
+                if self.enable_copy_output_files:
+                    ## \todo: combine these methods
+                    self._copy_output_files()
+                else:
+                    logger.warning('Copy output files is disabled!')
+        except Exception as e:
+            # Record the failed job as well (status 'failed'), then fail as before
+            if record_mc_info:
+                hpsmc.mc_info.update(self, start_time, time.time(), error=e)
+            raise
+
         if not self.dry_run:
 
-            # Print job timer info
-            stop_time = time.time()
-            elapsed = stop_time - start_time
-            logger.info("Job execution took {} seconds".format(round(elapsed, 4)))
-
-            # Copy by file path or ptag
-            if self.enable_copy_output_files:
-                ## \todo: combine these methods
-                self._copy_output_files()
-            else:
-                logger.warning('Copy output files is disabled!')
-
             # Record the job and update the output dir's MC_INFO.md
-            if self.enable_copy_output_files and self.enable_mc_info:
+            if record_mc_info:
                 hpsmc.mc_info.update(self, start_time, stop_time)
 
             # Perform job cleanup.

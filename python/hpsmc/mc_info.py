@@ -42,7 +42,12 @@ SOFTWARE_CONFIGS = [('SLIC', 'slic_dir'),
                     ('JobManager', 'hps_java_bin_jar'),
                     ('JobManager', 'conditions_url'),
                     ('JobManager', 'java_args'),
-                    ('ProcessMiniDst', 'minidst_install_dir')]
+                    ('ProcessMiniDst', 'minidst_install_dir'),
+                    ('HPSTR', 'hpstr_install_dir'),
+                    ('HPSTR', 'hpstr_base')]
+
+## Sub-directory of INFO_DIR for the records of failed jobs
+FAILED_DIR = 'failed'
 
 
 def _now():
@@ -57,6 +62,94 @@ def _hpsmc_build_info(hpsmc_dir):
             return json.load(f)
     except Exception:
         return {}
+
+
+def _git_info(path, max_up=4):
+    """! Commit, date and local-change flag of the git checkout containing path (looking up to max_up levels up)."""
+    d = os.path.abspath(path if os.path.isdir(path) else os.path.dirname(path))
+    for _ in range(max_up + 1):
+        if os.path.exists(os.path.join(d, '.git')):
+            break
+        parent = os.path.dirname(d)
+        if parent == d:
+            return {}
+        d = parent
+    else:
+        return {}
+    try:
+        def git(*args):
+            return subprocess.run(['git', '-C', d] + list(args), capture_output=True, text=True,
+                                  timeout=30).stdout.strip()
+        commit, date = (git('log', '-1', '--format=%h %cs').split() + [None, None])[:2]
+        if not commit:
+            return {}
+        return {'git_dir': d, 'commit': commit, 'date': date,
+                'local_changes': bool(git('status', '--porcelain', '--untracked-files=no'))}
+    except Exception:
+        return {}
+
+
+def _md5(path):
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _config_value(job, section, name):
+    """! A config value of the job, from its components (as configured) or else from the config files."""
+    for c in job.components:
+        if c.__class__.__name__ == section and getattr(c, name, None):
+            return getattr(c, name)
+    try:
+        if job.job_config.parser.has_option(section, name):
+            return job.job_config.parser.get(section, name)
+    except Exception:
+        pass
+    return None
+
+
+def _hps_java_info(job):
+    """! The hps-java jar used by the job: path, md5, Maven version and build time, and the git commit
+    of the checkout it was built in (if the jar is still inside it, e.g. <hps-java>/distribution/target/).
+    The jar itself holds no commit."""
+    jar = _config_value(job, 'JobManager', 'hps_java_bin_jar') or os.environ.get('HPS_JAVA_BIN_JAR')
+    if not jar or not os.path.isfile(jar):
+        return {}
+    info = {'jar': jar}
+    try:
+        info['md5'] = _md5(jar)
+    except Exception:
+        pass
+    try:
+        import zipfile
+        with zipfile.ZipFile(jar) as z:
+            text = z.read('META-INF/maven/org.hps/hps-distribution/pom.properties').decode('utf-8', errors='replace')
+        for line in text.splitlines():
+            if line.startswith('version='):
+                info['version'] = line.split('=', 1)[1].strip()
+            elif line.startswith('#') and not line.startswith('#Generated'):
+                info['built'] = line[1:].strip()
+    except Exception:
+        pass
+    git = _git_info(jar)
+    if git:
+        info['git'] = git
+    return info
+
+
+def _hpstr_info(job):
+    """! hpstr install dir and the git commit of its source (hpstr_base), if an HPSTR component ran."""
+    if not any(c.__class__.__name__ == 'HPSTR' for c in job.components):
+        return {}
+    info = {'install_dir': _config_value(job, 'HPSTR', 'hpstr_install_dir'),
+            'base': _config_value(job, 'HPSTR', 'hpstr_base')}
+    if info['base']:
+        git = _git_info(info['base'])
+        if git:
+            info['git'] = git
+    return info
 
 
 def _file_info(path):
@@ -159,11 +252,16 @@ def _write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def write_job_record(job, start_time, stop_time):
+def write_job_record(job, start_time, stop_time, error=None):
     """! Write the record of a finished job to <output_dir>/mc_info/<job name>.json.
+
+    A failed job (error given) is recorded in <output_dir>/mc_info/failed/<job name>.json instead, without its
+    output files (they were not copied, and files of an earlier run may still be there). A successful run
+    removes the failed record of the same job, and a failed rerun leaves an earlier successful record alone.
 
     @param job  the finished hpsmc.job.Job
     @param start_time, stop_time  job start and stop (seconds since the epoch)
+    @param error  the exception that stopped the job, or None if it succeeded
     @return path of the record
     """
     info_dir = os.path.join(job.output_dir, INFO_DIR)
@@ -196,12 +294,15 @@ def write_job_record(job, start_time, stop_time):
                            'return_code': rec.get('return_code')})
 
     outputs = {}
-    for src, dest in job.output_files.items():
-        path = os.path.join(job.output_dir, dest)
-        outputs[dest] = dict(_file_info(path), source=src, **count_events(path))
+    if error is None:
+        for src, dest in job.output_files.items():
+            path = os.path.join(job.output_dir, dest)
+            outputs[dest] = dict(_file_info(path), source=src, **count_events(path))
 
-    record = {'mc_info_version': 1,
+    record = {'mc_info_version': 2,
               'job_name': _job_name(job),
+              'status': 'ok' if error is None else 'failed',
+              'error': None if error is None else str(error),
               'job_id': job.job_id,
               'description': job.description,
               'user': getpass.getuser(),
@@ -219,15 +320,27 @@ def write_job_record(job, start_time, stop_time):
               'outputs': outputs,
               'hpsmc': dict(_hpsmc_build_info(job.hpsmc_dir), install_dir=job.hpsmc_dir),
               'slic': _slic_versions(job),
+              'hps_java': _hps_java_info(job),
+              'hpstr': _hpstr_info(job),
               'python': sys.version.split()[0]}
 
-    path = os.path.join(info_dir, record['job_name'] + '.json')
+    failed_path = os.path.join(info_dir, FAILED_DIR, record['job_name'] + '.json')
+    if error is None:
+        path = os.path.join(info_dir, record['job_name'] + '.json')
+    else:
+        os.makedirs(os.path.dirname(failed_path), exist_ok=True)
+        path = failed_path
     _write_atomic(path, json.dumps(record, indent=2, sort_keys=False, default=str) + '\n')
+    if error is None and os.path.exists(failed_path):
+        os.remove(failed_path)
     return path
 
 
-def _read_records(output_dir):
+def _read_records(output_dir, failed=False):
+    """! Records of the successful jobs, or with failed=True those in mc_info/failed/."""
     info_dir = os.path.join(output_dir, INFO_DIR)
+    if failed:
+        info_dir = os.path.join(info_dir, FAILED_DIR)
     records = []
     if not os.path.isdir(info_dir):
         return records
@@ -289,12 +402,19 @@ def _summarize_varying(name, vals):
 def make_readme(output_dir):
     """! Text of MC_INFO.md for all records in <output_dir>/mc_info."""
     records = _read_records(output_dir)
+    failed = _read_records(output_dir, failed=True)
     out = ['# MC information', '']
-    out.append('Written by hps-mc on %s from the %d job record(s) in `%s/`.' % (_now(), len(records), INFO_DIR))
+    out.append('Written by hps-mc on %s from the %d job record(s) in `%s/`%s.' % (
+        _now(), len(records), INFO_DIR,
+        ' and %d failed-job record(s) in `%s/%s/`' % (len(failed), INFO_DIR, FAILED_DIR) if failed else ''))
     out.append('Each job rewrites this file when it finishes; to rewrite it by hand: `hps-mc-info %s`.' % output_dir)
+    out.append('Jobs that finish at the same moment may each miss the other\'s record here (the records themselves '
+               'are kept), so after a batch run `hps-mc-info` once for a complete summary.')
     out.append('')
+    if failed:
+        out += _failed_section(records, failed)
     if not records:
-        out.append('No job records found.')
+        out.append('No successful job records found.')
         return '\n'.join(out) + '\n'
 
     # notes given in the job parameters
@@ -393,6 +513,33 @@ def make_readme(output_dir):
         vals = [v for v in vals if v]
         if vals:
             out.append('| %s `%s` | %s |' % (section, name, ', '.join('`%s`' % v for v in vals)))
+    for v in _values(records, lambda r: r.get('hps_java') or {}):
+        hj = json.loads(v)
+        if not hj:
+            continue
+        txt = '`%s`' % hj.get('jar')
+        if hj.get('version'):
+            txt += ', version %s' % hj['version']
+        if hj.get('built'):
+            txt += ', built %s' % hj['built']
+        git = hj.get('git') or {}
+        if git.get('commit'):
+            txt += ', from checkout `%s` at commit `%s` (%s)%s' % (
+                git.get('git_dir'), git['commit'], git.get('date'),
+                ' with local changes' if git.get('local_changes') else '')
+        if hj.get('md5'):
+            txt += ', md5 `%s`' % hj['md5']
+        out.append('| hps-java | %s |' % txt)
+    for v in _values(records, lambda r: r.get('hpstr') or {}):
+        hp = json.loads(v)
+        if not hp:
+            continue
+        txt = 'install `%s`, source `%s`' % (hp.get('install_dir'), hp.get('base'))
+        git = hp.get('git') or {}
+        if git.get('commit'):
+            txt += ' at commit `%s` (%s)%s' % (git['commit'], git.get('date'),
+                                             ' with local changes' if git.get('local_changes') else '')
+        out.append('| hpstr | %s |' % txt)
     out.append('| Python | %s |' % ', '.join(json.loads(v) for v in _values(records, lambda r: r['python'])))
     out.append('')
     out.append('The full hps-mc config of each job is in its record.')
@@ -428,6 +575,25 @@ def make_readme(output_dir):
     return '\n'.join(out) + '\n'
 
 
+def _failed_section(records, failed):
+    """! Lines of the 'Failed jobs' section."""
+    ok = {r['job_name']: r for r in records}
+    out = ['## Failed jobs', '',
+           'Their records are in `%s/%s/`; a later successful run of the same job removes its failed record.'
+           % (INFO_DIR, FAILED_DIR), '',
+           '| Job | Failed at | Last step run | Error | Earlier successful run |', '|---|---|---|---|---|']
+    for r in sorted(failed, key=lambda r: r['job_name']):
+        ran = [c['name'] for c in r.get('components', []) if c.get('seconds') is not None]
+        err = (r.get('error') or '').replace('|', '/').replace('\n', ' ')
+        if len(err) > 150:
+            err = err[:147] + '...'
+        prev = ok.get(r['job_name'])
+        out.append('| %s | %s | %s | %s | %s |' % (r['job_name'], r.get('stop'), ran[-1] if ran else '(none)', err,
+                                               'yes, kept (finished %s)' % prev['stop'] if prev else 'no'))
+    out.append('')
+    return out
+
+
 def _short_list(items, n=6):
     if len(items) <= n:
         return ', '.join(items)
@@ -441,10 +607,11 @@ def write_readme(output_dir):
     return path
 
 
-def update(job, start_time, stop_time):
-    """! Write the job's record and rewrite MC_INFO.md. Problems are logged, never raised."""
+def update(job, start_time, stop_time, error=None):
+    """! Write the job's record and rewrite MC_INFO.md. Problems are logged, never raised.
+    @param error  the exception that stopped the job, or None if it succeeded"""
     try:
-        record = write_job_record(job, start_time, stop_time)
+        record = write_job_record(job, start_time, stop_time, error)
         readme = write_readme(job.output_dir)
         logger.info('Wrote job record %s and %s' % (record, readme))
     except Exception as e:
